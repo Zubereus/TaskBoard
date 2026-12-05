@@ -416,8 +416,19 @@ class LanSyncManager extends EventEmitter {
 
   async _handleHostIncomingMessage(ws, clientMeta, msg) {
     if (msg.type === 'hello') {
+      const incomingClientId = msg.clientId || clientMeta.id
+      for (const [otherWs, otherMeta] of this.connectedClients.entries()) {
+        if (otherWs !== ws && otherMeta.clientId === incomingClientId) {
+          this.connectedClients.delete(otherWs)
+          try {
+            otherWs.close(4001, 'Replaced by new connection')
+          } catch {
+            // ignore
+          }
+        }
+      }
       clientMeta.name = msg.clientName || clientMeta.name
-      clientMeta.clientId = msg.clientId || clientMeta.id
+      clientMeta.clientId = incomingClientId
       const { employee, migratedEmployeeIds, updatedTasks } = await reconcilePersonProfile(
         this.db.employees,
         this.db.tasks,
@@ -503,7 +514,7 @@ class LanSyncManager extends EventEmitter {
   async _executeAction(action, payload) {
     switch (action) {
       case 'tasks:list':
-        return await this.db.tasks.list()
+        return (await this.db.tasks.list()).filter((task) => !task.personal)
       case 'tasks:add':
         if (payload.personal) throw new Error('Công việc cá nhân không được đồng bộ qua mạng LAN.')
         return await this.db.tasks.insert(payload)
@@ -543,23 +554,9 @@ class LanSyncManager extends EventEmitter {
         }
         return await this.db.employees.insert(payload)
       case 'employees:update':
-        return await this.db.employees.update(payload.id, payload.patch)
-      case 'employees:delete': {
-        const allTasks = await this.db.tasks.list()
-        const affected = allTasks.filter((t) =>
-          (t.assigneeIds || (t.assigneeId ? [t.assigneeId] : [])).includes(payload.id)
-        )
-        await Promise.all(
-          affected.map((t) => {
-            const current = t.assigneeIds || (t.assigneeId ? [t.assigneeId] : [])
-            return this.db.tasks.update(t.id, {
-              assigneeIds: current.filter((aid) => aid !== payload.id),
-              assigneeId: null
-            })
-          })
-        )
-        return await this.db.employees.remove(payload.id)
-      }
+        throw new Error('Chỉ máy chủ mới có quyền sửa thông tin thành viên.')
+      case 'employees:delete':
+        throw new Error('Chỉ máy chủ mới có quyền xóa thành viên.')
       case 'profile:claim':
         return await claimLegacyProfile(this.db.employees, this.db.tasks, {
           personId: payload?.personId,

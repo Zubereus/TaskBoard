@@ -3,6 +3,7 @@ import net from 'node:net'
 import fs from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
+import WebSocket from 'ws'
 import { LanSyncManager } from './lan-sync.js'
 import { JsonCollection } from './db.js'
 
@@ -447,5 +448,42 @@ describe('LAN sync integration', () => {
     expect(client.mode).toBe('client')
     expect(host.wss).toBeNull()
     expect(client.clientWs).toBeNull()
+  })
+
+  it('enforces client authorization and deduplicates clientId on hello', async () => {
+    const host = new LanSyncManager(createDb(
+      [
+        { id: 'priv-1', title: 'Host personal', personal: true, done: false },
+        { id: 'pub-1', title: 'Host shared', personal: false, done: false }
+      ],
+      [{ id: 'emp-1', name: 'An', role: 'Dev' }]
+    ))
+    const client = new LanSyncManager(createDb())
+    managers.push(host, client)
+    const port = await findFreePort()
+    await host.startHost(port)
+    await client.startClient('127.0.0.1', port, false)
+    await waitFor(() => client.clientConnected)
+
+    const visibleTasks = await client.sendClientAction('tasks:list')
+    expect(visibleTasks).toEqual([expect.objectContaining({ id: 'pub-1' })])
+    await expect(client.sendClientAction('employees:update', { id: 'emp-1', patch: { name: 'Hacked' } }))
+      .rejects.toThrow('Chỉ máy chủ')
+    await expect(client.sendClientAction('employees:delete', { id: 'emp-1' }))
+      .rejects.toThrow('Chỉ máy chủ')
+
+    const ws1 = new WebSocket(`ws://127.0.0.1:${port}`)
+    await new Promise((res) => ws1.once('open', res))
+    let ws1ClosedCode = null
+    ws1.on('close', (code) => { ws1ClosedCode = code })
+    ws1.send(JSON.stringify({ type: 'hello', clientId: 'dup-id', clientName: 'First' }))
+    await waitFor(() => host.getStatus().host.clients.some((c) => c.id === 'dup-id'))
+
+    const ws2 = new WebSocket(`ws://127.0.0.1:${port}`)
+    await new Promise((res) => ws2.once('open', res))
+    ws2.send(JSON.stringify({ type: 'hello', clientId: 'dup-id', clientName: 'Second' }))
+    await waitFor(() => ws1ClosedCode === 4001)
+    expect(host.getStatus().host.clients.filter((c) => c.id === 'dup-id')).toHaveLength(1)
+    ws2.close()
   })
 })
